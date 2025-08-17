@@ -519,7 +519,7 @@ function putBinaryImageData(ctx, imgData) {
       }
 
       destPos = 0;
-      for (j = elemsInThisChunk; j--; ) {
+      for (j = elemsInThisChunk; j--;) {
         dest[destPos++] = src[srcPos++];
         dest[destPos++] = src[srcPos++];
         dest[destPos++] = src[srcPos++];
@@ -981,11 +981,11 @@ class CanvasGraphics {
       if (cachedImage && !isPatternFill) {
         const offsetX = Math.round(
           Math.min(currentTransform[0], currentTransform[2]) +
-            currentTransform[4]
+          currentTransform[4]
         );
         const offsetY = Math.round(
           Math.min(currentTransform[1], currentTransform[3]) +
-            currentTransform[5]
+          currentTransform[5]
         );
         return {
           canvas: cachedImage,
@@ -1429,7 +1429,7 @@ class CanvasGraphics {
     if (!(path instanceof Path2D)) {
       // Using a SVG string is slightly slower than using the following loop.
       const path2d = (data[0] = new Path2D());
-      for (let i = 0, ii = path.length; i < ii; ) {
+      for (let i = 0, ii = path.length; i < ii;) {
         switch (path[i++]) {
           case DrawOPS.moveTo:
             path2d.moveTo(path[i++], path[i++]);
@@ -2650,11 +2650,11 @@ class CanvasGraphics {
 
       maskCtx.fillStyle = isPatternFill
         ? fillColor.getPattern(
-            maskCtx,
-            this,
-            getCurrentTransformInverse(ctx),
-            PathType.FILL
-          )
+          maskCtx,
+          this,
+          getCurrentTransformInverse(ctx),
+          PathType.FILL
+        )
         : fillColor;
       maskCtx.fillRect(0, 0, width, height);
 
@@ -3057,6 +3057,175 @@ class CanvasGraphics {
     return true;
   }
 }
+
+// ======= BEGIN BIONIC READING PATCH (width-aware + bold/size skip) =======
+(function () {
+
+  const BIONIC = {
+    enabled: true,
+    exactHalfRule: false,   // NEW: bold ceil(n/2) glyphs per word
+    // keep your existing skips:
+    // skipAllCaps: true,
+    // skipDigits: true,
+    // skipIfFontLooksBold: true,
+    // skipIfFontSizeGtePx: 16,
+
+    skipIfFontLooksBold: false,
+    skipIfFontSizeGtePx: 0,
+    skipAllCaps: false,
+    skipDigits: false,
+    // these are ignored when exactHalfRule=true:
+    ratio: 0.50,
+    widthWeighted: false,
+    minLeadGlyphs: 1,
+    minWordGlyphs: 1,
+    strokeScale: 0.05,
+    minStrokePx: 0.35,
+  };
+  // const BIONIC = {
+  //   enabled: true,
+
+  //   // Emphasis amount
+  //   ratio: 0.48,          // target fraction of the word’s visual width to emphasize
+  //   minLeadGlyphs: 1,     // at least this many glyphs emphasized
+  //   minWordGlyphs: 3,     // skip tiny words
+  //   widthWeighted: true,  // use glyph width (advance) rather than glyph count
+
+  //   // Visual strength
+  //   strokeScale: 0.035,   // stroke width ~= fontSize * strokeScale
+  //   minStrokePx: 0.35,    // never go thinner than this (in device px)
+
+  //   // Skips
+  //   skipAllCaps: true,
+  //   skipDigits: true,
+  //   // Skip if the current font *looks* bold/black/semibold (heuristic)
+  //   skipIfFontLooksBold: true,
+  //   // Skip very large text (headlines/titles). Set to 0 to disable.
+  //   skipIfFontSizeGtePx: 16,  // 16px+ often corresponds to titles in papers (body ~10-12px)
+  // };
+
+  const _showText = CanvasGraphics.prototype.showText;
+
+  function looksBoldFont(font) {
+    if (!font) return false;
+    // PDF.js font objects often have useful flags; fall back to name heuristics.
+    const name = (font.name || font.loadedName || font.fallbackName || "").toString();
+    const flagMaybeBold = !!(font.black || font.bold || font.heavy || font.semibold);
+    const nameBoldish = /Bold|Black|Heavy|Semibold|Demi|Medium|Strong/i.test(name);
+    return flagMaybeBold || nameBoldish;
+  }
+
+  function isSpaceGlyph(g) {
+    if (!g) return true;
+    if (g.isSpace) return true;
+    const u = g.unicode;
+    return !u || /^\s$/.test(u);
+  }
+
+  function isStylableWordGlyph(g) {
+    const u = g && g.unicode;
+    if (!u) return false;
+    if (BIONIC.skipDigits && /^[0-9]+$/.test(u)) return false;
+    if (BIONIC.skipAllCaps && u.length >= 3 && u === u.toUpperCase()) return false;
+    return true;
+  }
+
+  function leadCountByWidth(glyphs, targetRatio) {
+    // Sum widths; PDF.js glyph objects usually have .width (font units) and spacing handled by renderer.
+    // We only need relative widths across the word; fallback to 1 when width missing.
+    let total = 0;
+    const w = glyphs.map(g => (typeof g.width === "number" && g.width > 0) ? g.width : 1);
+    for (const x of w) total += x;
+    const target = total * targetRatio;
+    let acc = 0, i = 0;
+    for (; i < w.length; i++) {
+      acc += w[i];
+      if (acc >= target) break;
+    }
+    // Ensure at least minLeadGlyphs
+    return Math.max(BIONIC.minLeadGlyphs, Math.min(i + 1, glyphs.length));
+  }
+
+  CanvasGraphics.prototype.showText = function (glyphs) {
+    if (!BIONIC.enabled || !glyphs || !glyphs.length) {
+      return _showText.call(this, glyphs);
+    }
+
+    // Skip if font is large (likely headings) or already bold-ish.
+    const fontSizePx =
+      (this.current.fontSize || (this.current.font && this.current.font.size)) || 10;
+    if (BIONIC.skipIfFontSizeGtePx && fontSizePx >= BIONIC.skipIfFontSizeGtePx) {
+      return _showText.call(this, glyphs);
+    }
+    if (BIONIC.skipIfFontLooksBold && looksBoldFont(this.current.font)) {
+      return _showText.call(this, glyphs);
+    }
+
+    // Split into runs: spaces vs words
+    const runs = [];
+    let buf = [];
+    const flush = () => { if (buf.length) { runs.push({ type: "word", glyphs: buf }); buf = []; } };
+    for (let i = 0; i < glyphs.length; i++) {
+      const g = glyphs[i];
+      if (isSpaceGlyph(g)) {
+        flush();
+        runs.push({ type: "space", glyphs: [g] });
+      } else {
+        buf.push(g);
+      }
+    }
+    flush();
+
+    // Save current state to restore after leading draws
+    const savedMode = this.current.textRenderingMode;
+    const savedLineWidth = this.current.lineWidth;
+
+    const strokeWidth = Math.max(BIONIC.minStrokePx, fontSizePx * BIONIC.strokeScale);
+
+    for (const run of runs) {
+      if (run.type === "space") {
+        _showText.call(this, run.glyphs);
+        continue;
+      }
+      const w = run.glyphs;
+      if (w.length < BIONIC.minWordGlyphs || !w.some(isStylableWordGlyph)) {
+        _showText.call(this, w);
+        continue;
+      }
+
+      // const leadCount = BIONIC.widthWeighted
+      //   ? leadCountByWidth(w, BIONIC.ratio)
+      //   : Math.max(BIONIC.minLeadGlyphs, Math.floor(w.length * BIONIC.ratio));
+
+      let leadCount;
+      if (BIONIC.exactHalfRule) {
+        // Count glyphs, not width; ligatures count as one (that’s OK)
+        leadCount = Math.ceil(w.length / 2);
+      } else if (BIONIC.widthWeighted) {
+        leadCount = leadCountByWidth(w, BIONIC.ratio);
+      } else {
+        leadCount = Math.max(BIONIC.minLeadGlyphs, Math.floor(w.length * BIONIC.ratio));
+      }
+
+      // Leading: fill+stroke
+      this.setTextRenderingMode(2); // fill+stroke
+      this.setLineWidth(strokeWidth);
+      _showText.call(this, w.slice(0, leadCount));
+
+      // Rest: original rendering mode
+      this.setTextRenderingMode(savedMode);
+      this.setLineWidth(savedLineWidth);
+      if (leadCount < w.length) {
+        _showText.call(this, w.slice(leadCount));
+      }
+    }
+
+    // Restore
+    this.setTextRenderingMode(savedMode);
+    this.setLineWidth(savedLineWidth);
+  };
+})();
+/// ======= END BIONIC READING PATCH =======
 
 for (const op in OPS) {
   if (CanvasGraphics.prototype[op] !== undefined) {
