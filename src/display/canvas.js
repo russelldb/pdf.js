@@ -3058,67 +3058,43 @@ class CanvasGraphics {
   }
 }
 
-// ======= BEGIN BIONIC READING PATCH (width-aware + bold/size skip) =======
+// ======= BEGIN BIONIC READING PATCH (debug + TJ support) =======
 (function () {
-
   const BIONIC = {
     enabled: true,
-    exactHalfRule: false,   // NEW: bold ceil(n/2) glyphs per word
-    // keep your existing skips:
-    // skipAllCaps: true,
-    // skipDigits: true,
-    // skipIfFontLooksBold: true,
-    // skipIfFontSizeGtePx: 16,
 
-    skipIfFontLooksBold: false,
-    skipIfFontSizeGtePx: 0,
-    skipAllCaps: false,
-    skipDigits: false,
-    // these are ignored when exactHalfRule=true:
-    ratio: 0.50,
-    widthWeighted: false,
-    minLeadGlyphs: 1,
+    // Size window (device px); outside this we skip
+    applyPxMin: 5,             // avoid tiny footers
+    applyPxMax: 30,             // avoid big headings/titles
+
+    // Heuristics
+    skipAllCaps: true,
+    skipDigits: true,
+    skipIfFontLooksBold: true,  // skip already-bold-ish fonts
+    skipIfAlreadyStroke: true,  // skip if current mode is fill+stroke
+
+    // Visual strength
+    strokeScale: 0.035,         // stroke ~= fontPx * scale
+    minStrokePx: 0.4,
+
+    // Word guards
     minWordGlyphs: 1,
-    strokeScale: 0.05,
-    minStrokePx: 0.35,
+    minLeadGlyphs: 1,
   };
-  // const BIONIC = {
-  //   enabled: true,
 
-  //   // Emphasis amount
-  //   ratio: 0.48,          // target fraction of the word’s visual width to emphasize
-  //   minLeadGlyphs: 1,     // at least this many glyphs emphasized
-  //   minWordGlyphs: 3,     // skip tiny words
-  //   widthWeighted: true,  // use glyph width (advance) rather than glyph count
-
-  //   // Visual strength
-  //   strokeScale: 0.035,   // stroke width ~= fontSize * strokeScale
-  //   minStrokePx: 0.35,    // never go thinner than this (in device px)
-
-  //   // Skips
-  //   skipAllCaps: true,
-  //   skipDigits: true,
-  //   // Skip if the current font *looks* bold/black/semibold (heuristic)
-  //   skipIfFontLooksBold: true,
-  //   // Skip very large text (headlines/titles). Set to 0 to disable.
-  //   skipIfFontSizeGtePx: 16,  // 16px+ often corresponds to titles in papers (body ~10-12px)
-  // };
-
-  const _showText = CanvasGraphics.prototype.showText;
+  // Expose live config
+  window.BR_cfg = BIONIC;
 
   function looksBoldFont(font) {
     if (!font) return false;
-    // PDF.js font objects often have useful flags; fall back to name heuristics.
     const name = (font.name || font.loadedName || font.fallbackName || "").toString();
-    const flagMaybeBold = !!(font.black || font.bold || font.heavy || font.semibold);
-    const nameBoldish = /Bold|Black|Heavy|Semibold|Demi|Medium|Strong/i.test(name);
-    return flagMaybeBold || nameBoldish;
+    const flags = !!(font.black || font.bold || font.heavy || font.semibold || font.medium);
+    const byName = /Bold|Black|Heavy|Semibold|Demi|Medium|Strong/i.test(name);
+    return flags || byName;
   }
 
   function isSpaceGlyph(g) {
-    if (!g) return true;
-    if (g.isSpace) return true;
-    const u = g.unicode;
+    const u = g && g.unicode;
     return !u || /^\s$/.test(u);
   }
 
@@ -3130,102 +3106,97 @@ class CanvasGraphics {
     return true;
   }
 
-  function leadCountByWidth(glyphs, targetRatio) {
-    // Sum widths; PDF.js glyph objects usually have .width (font units) and spacing handled by renderer.
-    // We only need relative widths across the word; fallback to 1 when width missing.
-    let total = 0;
-    const w = glyphs.map(g => (typeof g.width === "number" && g.width > 0) ? g.width : 1);
-    for (const x of w) total += x;
-    const target = total * targetRatio;
-    let acc = 0, i = 0;
-    for (; i < w.length; i++) {
-      acc += w[i];
-      if (acc >= target) break;
-    }
-    // Ensure at least minLeadGlyphs
-    return Math.max(BIONIC.minLeadGlyphs, Math.min(i + 1, glyphs.length));
+  function effectiveFontPx(self) {
+    const ts = self.current;
+    const tm = ts.textMatrix; // [a b c d e f]
+    const scale = tm ? Math.hypot(tm[0], tm[1]) : 1;
+    const fontEm = ts.fontSize || (ts.font && ts.font.size) || 10;
+    const out = self.outputScale ? self.outputScale.sy : 1;
+    return Math.max(1, fontEm * scale * out);
   }
 
+  const _showText = CanvasGraphics.prototype.showText;
+  const _showType3Text = CanvasGraphics.prototype.showType3Text;
+
+  // Core word-render helper for a glyph array "w"
+  function renderWord(self, glyphsWord, px) {
+    const w = glyphsWord;
+    if (w.length < BIONIC.minWordGlyphs || !w.some(isStylableWordGlyph)) {
+      _showText.call(self, w);
+      return;
+    }
+
+    // lead count with guard (never whole word)
+    let leadCount = Math.ceil(w.length / 2);
+    leadCount = Math.max(BIONIC.minLeadGlyphs, Math.min(leadCount, w.length - 1));
+
+    // draw leading
+    const savedMode = self.current.textRenderingMode;
+    const savedLW = self.current.lineWidth;
+    const strokeW = Math.max(BIONIC.minStrokePx, px * BIONIC.strokeScale);
+
+    self.setTextRenderingMode(2); // fill+stroke
+    self.setLineWidth(strokeW);
+    _showText.call(self, w.slice(0, leadCount));
+
+    // draw rest
+    if (BIONIC.debugColorize) self.setFillRGBColor(0, 0, 0);
+
+    self.setTextRenderingMode(savedMode);
+    self.setLineWidth(savedLW);
+    _showText.call(self, w.slice(leadCount));
+  }
+
+  // ---- Override: showText ------------------------------------
+
   CanvasGraphics.prototype.showText = function (glyphs) {
-    if (!BIONIC.enabled || !glyphs || !glyphs.length) {
+    const px = effectiveFontPx(this);
+
+    if (!BIONIC.enabled || !glyphs || !glyphs.length) return _showText.call(this, glyphs);
+
+    if ((BIONIC.applyPxMin && px < BIONIC.applyPxMin) ||
+      (BIONIC.applyPxMax && px >= BIONIC.applyPxMax)) {
       return _showText.call(this, glyphs);
     }
 
-    // Skip if font is large (likely headings) or already bold-ish.
-    const fontSizePx =
-      (this.current.fontSize || (this.current.font && this.current.font.size)) || 10;
-    if (BIONIC.skipIfFontSizeGtePx && fontSizePx >= BIONIC.skipIfFontSizeGtePx) {
+    // already using fill+stroke (avoid double-bold)
+    if (BIONIC.skipIfAlreadyStroke && this.current.textRenderingMode === 2) {
       return _showText.call(this, glyphs);
     }
+
+    // font looks bold
     if (BIONIC.skipIfFontLooksBold && looksBoldFont(this.current.font)) {
       return _showText.call(this, glyphs);
     }
 
-    // Split into runs: spaces vs words
+    // split by Unicode whitespace (not g.isSpace)
     const runs = [];
     let buf = [];
-    const flush = () => { if (buf.length) { runs.push({ type: "word", glyphs: buf }); buf = []; } };
+    const flush = () => { if (buf.length) { runs.push(buf); buf = []; } };
     for (let i = 0; i < glyphs.length; i++) {
       const g = glyphs[i];
-      if (isSpaceGlyph(g)) {
-        flush();
-        runs.push({ type: "space", glyphs: [g] });
-      } else {
-        buf.push(g);
-      }
+      if (isSpaceGlyph(g)) { flush(); runs.push([g]); } else { buf.push(g); }
     }
     flush();
 
-    // Save current state to restore after leading draws
-    const savedMode = this.current.textRenderingMode;
-    const savedLineWidth = this.current.lineWidth;
-
-    const strokeWidth = Math.max(BIONIC.minStrokePx, fontSizePx * BIONIC.strokeScale);
-
-    for (const run of runs) {
-      if (run.type === "space") {
-        _showText.call(this, run.glyphs);
-        continue;
-      }
-      const w = run.glyphs;
-      if (w.length < BIONIC.minWordGlyphs || !w.some(isStylableWordGlyph)) {
-        _showText.call(this, w);
-        continue;
-      }
-
-      // const leadCount = BIONIC.widthWeighted
-      //   ? leadCountByWidth(w, BIONIC.ratio)
-      //   : Math.max(BIONIC.minLeadGlyphs, Math.floor(w.length * BIONIC.ratio));
-
-      let leadCount;
-      if (BIONIC.exactHalfRule) {
-        // Count glyphs, not width; ligatures count as one (that’s OK)
-        leadCount = Math.ceil(w.length / 2);
-      } else if (BIONIC.widthWeighted) {
-        leadCount = leadCountByWidth(w, BIONIC.ratio);
+    // render: spaces pass-thru, words via renderWord
+    for (const r of runs) {
+      if (r.length === 1 && isSpaceGlyph(r[0])) {
+        _showText.call(this, r);
       } else {
-        leadCount = Math.max(BIONIC.minLeadGlyphs, Math.floor(w.length * BIONIC.ratio));
-      }
-
-      // Leading: fill+stroke
-      this.setTextRenderingMode(2); // fill+stroke
-      this.setLineWidth(strokeWidth);
-      _showText.call(this, w.slice(0, leadCount));
-
-      // Rest: original rendering mode
-      this.setTextRenderingMode(savedMode);
-      this.setLineWidth(savedLineWidth);
-      if (leadCount < w.length) {
-        _showText.call(this, w.slice(leadCount));
+        renderWord(this, r, px);
       }
     }
 
-    // Restore
-    this.setTextRenderingMode(savedMode);
-    this.setLineWidth(savedLineWidth);
   };
+
+  // Type3: leave as-is for now
+  CanvasGraphics.prototype.showType3Text = function (glyphs) {
+    return _showType3Text.call(this, glyphs);
+  };
+
 })();
-/// ======= END BIONIC READING PATCH =======
+// ======= END BIONIC READING PATCH =======
 
 for (const op in OPS) {
   if (CanvasGraphics.prototype[op] !== undefined) {
